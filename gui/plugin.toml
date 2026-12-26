@@ -1,0 +1,10 @@
+id = "model-hub"
+name = "Model Hub"
+version = "1.0.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Manage providers and compare TeamoRouter pricing and quality"
+capabilities = ["server-rpc"]
+
+[[stores]]
+name = "lang"

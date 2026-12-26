@@ -1,0 +1,11 @@
+{
+  "name": "model-hub",
+  "version": "1.0.0",
+  "description": "OpenCode V2 provider controls with TeamoRouter pricing and Pareto analysis",
+  "type": "module",
+  "exports": { ".": "./index.ts", "./rpc": "./rpc.ts", "./gui-experimental": "./gui/plugin.toml" },
+  "files": ["index.ts", "rpc.ts", "state.ts", "quality.json", "gui"],
+  "scripts": { "test": "node --test *.test.ts", "check": "node node_modules/typescript/bin/tsc --noEmit && node node_modules/typescript/bin/tsc -p tsconfig.gui.json --noEmit" },
+  "dependencies": { "@opencode/plugin": "2.6.7" },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.0" }
+}
