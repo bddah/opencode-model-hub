@@ -66,6 +66,7 @@ interface ProviderWire {
 }
 
 interface ListOutput {
+  quotes?: ModelWire[]
   providers: ProviderWire[]
   disabledProviders: string[]
   disabledModels: string[]
@@ -134,9 +135,9 @@ const STRINGS = {
     textOnly: "Только текстовые (LLM)",
     textOnlyTitle:
       "Неактивные модели с генерацией изображений/видео и структурированным выводом (Jev): остаются на графике серыми, без выбора",
-    tieredOnly: "С надбавкой за длинный контекст",
-    tieredOnlyTitle:
-      "Модели, у которых цены входа/выхода свыше порога контекста умножаются (например ×2 свыше 272K токенов)",
+    excludeTiered: "Без надбавки за длинный контекст",
+    excludeTieredTitle: "Скрыть модели с повышенной ценой при длинном контексте",
+    legendOff: "выключена",
     legendFrontier: "фронтьер",
     legendTier: "тариф по контексту (цены свыше порога умножаются)",
     legendFree: "free",
@@ -155,7 +156,7 @@ const STRINGS = {
     wholeContext: "весь контекст",
     per1M: "за 1M",
     freePrice: "бесплатно",
-    clickHint: "Наведите на точку для подсказки, нажмите для деталей",
+    clickHint: "ЛКМ по точке: карточка модели. ПКМ: включить или выключить модель.",
     cQuality: "Качество",
     cInput: "Вход $/1M",
     cOutput: "Выход $/1M",
@@ -179,7 +180,7 @@ const STRINGS = {
     zoomOut: "Отдалить",
     zoomReset: "Сбросить масштаб",
     zoomHint: "Колесо мыши – масштаб, перетаскивание – сдвиг",
-    inactiveTitle: "Неактивные модели (без цены за 1M токенов)",
+    inactiveTitle: "Без сопоставимой цены за 1 млн токенов",
     legendInactive: "неактивные (image / video / structured)",
   },
   en: {
@@ -199,9 +200,9 @@ const STRINGS = {
     textOnly: "Text-only (LLM)",
     textOnlyTitle:
       "Inactive image/video-generation and structured-output (Jev) models: stay on the chart greyed out and unclickable",
-    tieredOnly: "Long-context surcharge",
-    tieredOnlyTitle:
-      "Models whose input/output prices are multiplied above a context threshold (e.g. ×2 above 272K tokens)",
+    excludeTiered: "No long-context surcharge",
+    excludeTieredTitle: "Hide models that cost more at longer context lengths",
+    legendOff: "disabled",
     legendFrontier: "frontier",
     legendTier: "context tier (prices above the threshold are multiplied)",
     legendFree: "free",
@@ -220,7 +221,7 @@ const STRINGS = {
     wholeContext: "whole context",
     per1M: "per 1M",
     freePrice: "free",
-    clickHint: "Hover a point for details, click to pin the card",
+    clickHint: "Click a point for details. Right-click to enable or disable the model.",
     cQuality: "Quality",
     cInput: "Input $/1M",
     cOutput: "Output $/1M",
@@ -244,7 +245,7 @@ const STRINGS = {
     zoomOut: "Zoom out",
     zoomReset: "Reset zoom",
     zoomHint: "Mouse wheel – zoom, drag – pan",
-    inactiveTitle: "Inactive models (no per-1M-token price)",
+    inactiveTitle: "No comparable price per 1M tokens",
     legendInactive: "inactive (image / video / structured)",
   },
 } as const
@@ -393,7 +394,9 @@ export default plugin.defineWindow((ctx) => {
   const searchEditor = ctx.CreateEditor("")
 
   const CYAN = ui.hex("#22d3ee")
-  const PURPLE = ui.hex("#a78bfa")
+  const SURCHARGE = ui.hex("#ef4444")
+  const DIM = ui.hex("#8994a668")
+  const DIM_RED = ui.hex("#ef444455")
   const AMBER = ui.hex("#f59e0b")
   const DARK_STROKE = ui.hex("#0f172a")
 
@@ -410,9 +413,9 @@ export default plugin.defineWindow((ctx) => {
   let error: string | null = null
   let selectedID: string | null = null
   let hoverID: string | null = null
-  let showFree = false
-  let textOnly = true
-  let tieredOnly = false
+  let showFree = true
+  let textOnly = false
+  let excludeTiered = false
   let provider = ""
   let query = searchEditor.Text()
   let chartView: ChartBounds | null = null
@@ -460,8 +463,8 @@ export default plugin.defineWindow((ctx) => {
 
   function applySnapshot(data: Snapshot | undefined | null) {
     if (!data || !Array.isArray(data.prices)) return
-    models = data.prices
-    prices = new Map(models.map(m => [m.modelID, m]))
+    remote = data.prices.map(m => ({ ...m, provider: 'teamorouter', name: `${m.name} · ${m.provider}` }))
+    mergePrices()
     at = typeof data.at === "number" ? data.at : null
     if (typeof data.version === "string" && data.version) pluginVersion = data.version
     const src = data.qualitySource
@@ -536,9 +539,13 @@ export default plugin.defineWindow((ctx) => {
   function applyCatalog(data: ListOutput | undefined | null) {
     if (!data || !Array.isArray(data.providers)) return
     providers = data.providers
-    router = providers.find(p => p.id === "teamorouter")
-    linked = new Map(router?.models.map(m => [m.id, m]) ?? [])
-    resetFilterView()
+    linked.clear()
+    for (const p of providers) {
+      for (const m of p.models) linked.set(`${p.id}/${m.id}`, { ...m, available: p.available })
+    }
+    local = data.quotes ?? []
+    mergePrices()
+    if (availableOnly) resetFilterView()
     catalogAt = Date.now()
   }
 
@@ -591,7 +598,7 @@ export default plugin.defineWindow((ctx) => {
   // --- panel UI --------------------------------------------------------------
 
   function modelRow(p: ProviderWire, m: CatalogModel, l: Strings): UiNode {
-    const price = p.id === "teamorouter" ? prices.get(m.id) : undefined
+    const price = prices.get(`${p.id}/${m.id}`)
     return ui.row(
       {
         key: `m:${p.id}/${m.id}`,
@@ -774,8 +781,19 @@ export default plugin.defineWindow((ctx) => {
   let tab = "catalog"
   let availableOnly = false
   let prices = new Map<string, ModelWire>()
-  let router: ProviderWire | undefined
-  let linked = new Map<string, CatalogModel>()
+  const linked = new Map<string, CatalogModel & { available: boolean }>()
+  let local: ModelWire[] = []
+  let remote: ModelWire[] = []
+
+  // Chart IDs are provider-qualified. Keep the original ID in linked for RPC.
+  function mergePrices() {
+    prices.clear()
+    for (const quote of [...local, ...remote]) {
+      const modelID = `${quote.provider}/${quote.modelID}`
+      prices.set(modelID, { ...quote, modelID })
+    }
+    models = Array.from(prices.values())
+  }
 
   function priceLabel(m: ModelWire) {
     const unit = m.unit === "tokens" ? (lang === "ru" ? "1 млн токенов" : "1M tokens") : m.unit
@@ -785,16 +803,16 @@ export default plugin.defineWindow((ctx) => {
 
   function availability(m: ModelWire): UiNode {
     const entry = linked.get(m.modelID)
-    if (!router?.available || !entry) {
-      const message = !router?.available
-        ? (lang === "ru" ? "TeamoRouter недоступен" : "TeamoRouter unavailable")
+    if (!entry?.available) {
+      const message = entry
+        ? (lang === "ru" ? "Провайдер недоступен" : "Provider unavailable")
         : (lang === "ru" ? "Нет в каталоге OpenCode" : "Not in OpenCode catalog")
       return ui.text(message, { size: 12, color: "text-weak" })
     }
     const label = entry.locked ? CATALOG[lang].disabledInConfig : (lang === "ru" ? "Включено в OpenCode" : "Enabled in OpenCode")
     return ui.row({ gap: 8, align: "center" }, [
       ui.switch({ checked: entry.enabled, disabled: busy || catalogLoading || entry.locked,
-        label: label + ": " + m.name, onChange: e => toggleModel("teamorouter", m.modelID, !!e.checked) }),
+        label: label + ": " + m.name, onChange: e => toggleModel(m.provider, entry.id, !!e.checked) }),
       ui.text(label, { size: 12 }),
     ])
   }
@@ -806,18 +824,16 @@ export default plugin.defineWindow((ctx) => {
   }
 
   function baseModels(): ModelWire[] {
-    let list = availableOnly ? models.filter(m => router?.available && linked.get(m.modelID)?.enabled) : models
-    if (!showFree) list = list.filter((m) => !((m.blended ?? 1) < 0.01))
-    if (tieredOnly) list = list.filter((m) => m.tiered)
+    let list = availableOnly ? models.filter(m => linked.has(m.modelID) && !isOff(m)) : models
+    if (!showFree) list = list.filter(m => m.blended !== 0)
+    if (excludeTiered) list = list.filter((m) => !m.tiered)
     return list
   }
 
   function providerList(): string[] {
     return [
       ...new Set(
-        baseModels()
-          .filter((m) => m.unit === "tokens" && m.blended !== null && m.quality > 0)
-          .map((m) => provKey(m.provider)),
+        models.map(m => provKey(m.provider)),
       ),
     ].sort()
   }
@@ -836,8 +852,13 @@ export default plugin.defineWindow((ctx) => {
     return list
   }
 
-  function frontierModels(): ModelWire[] {
-    return paretoFrontier(visibleModels().filter(isTextModel))
+  function isOff(m: ModelWire) {
+    const entry = linked.get(m.modelID)
+    return !!entry && (!entry.available || !entry.enabled)
+  }
+
+  function frontierModels(visible: ModelWire[]): ModelWire[] {
+    return paretoFrontier(visible.filter(m => m.unit === 'tokens' && isTextModel(m) && !isOff(m)))
   }
 
   function selectModel(id: string | null) {
@@ -854,7 +875,7 @@ export default plugin.defineWindow((ctx) => {
 
   function chartData(): ChartData {
     const visible = visibleModels()
-    const frontier = paretoFrontier(visible.filter(isTextModel))
+    const frontier = frontierModels(visible)
     const frontierIDs = new Set(frontier.map((m) => m.modelID))
     const displayed = visible.filter(
       (m) => m.blended !== null && m.blended >= 0 && m.unit === "tokens" && m.quality > 0,
@@ -947,11 +968,12 @@ export default plugin.defineWindow((ctx) => {
       const n = arr.length
       arr.forEach((p, i) => {
         // Разводим совпадающие координаты, чтобы точки не лежали друг на друге.
-        const dx = n > 1 ? (i - (n - 1) / 2) * 7 : 0
-        const dy = n > 1 ? (i % 2 === 0 ? -5 : 5) : 0
-        const x = p.x0 + dx
-        const y = p.y0 + dy
-        if (x < PAD.l || x > W - PAD.r || y < PAD.t || y > H - PAD.b) return
+        const cols = Math.ceil(Math.sqrt(n))
+        const rows = Math.ceil(n / cols)
+        const left = Math.max(PAD.l, Math.min(W - PAD.r - (cols - 1) * 12, p.x0 - (cols - 1) * 6))
+        const top = Math.max(PAD.t, Math.min(H - PAD.b - (rows - 1) * 12, p.y0 - (rows - 1) * 6))
+        const x = left + (i % cols) * 12
+        const y = top + Math.floor(i / cols) * 12
         points.push({ m: p.m, x, y, frontier: p.frontier, inactive: p.inactive })
       })
     }
@@ -1139,30 +1161,24 @@ export default plugin.defineWindow((ctx) => {
     for (const p of g.points) {
       const isSelected = selectedID === p.m.modelID
       const isHover = hoverID === p.m.modelID
-      const color: Color = p.inactive
-        ? "text-weaker"
-        : isSelected
-          ? AMBER
-          : p.frontier
-            ? CYAN
-            : (p.m.blended ?? 1) <= 0
-              ? "text-weaker"
-              : p.m.tiered
-                ? PURPLE
-                : "text-weak"
-      const r = p.inactive ? 5 : isSelected ? 9 : p.frontier ? 7.5 : 6
+      const off = isOff(p.m)
+      const outline = !off && !p.inactive && !p.m.tiered
+      let color: Color = (p.m.blended ?? 1) <= 0 ? "text-weaker" : "text-weak"
+      if (p.frontier) color = CYAN
+      if (isSelected) color = AMBER
+      if (p.inactive) color = "text-weaker"
+      if (p.m.tiered) color = SURCHARGE
+      if (off) color = p.m.tiered ? DIM_RED : DIM
+      const r = off || p.inactive ? 5 : isSelected ? 9 : p.frontier ? 7.5 : 6
       shapes.push({
         kind: "circle",
         center: [p.x, p.y],
         radius: r,
         fill: color,
-        stroke: p.frontier && !p.inactive ? DARK_STROKE : undefined,
+        stroke: outline && p.frontier ? DARK_STROKE : undefined,
         strokeWidth: 1.5,
       })
-      if (p.m.tiered && !p.inactive) {
-        shapes.push({ kind: "circle", center: [p.x, p.y], radius: r + 3, stroke: PURPLE, strokeWidth: 1.5 })
-      }
-      if (isHover && !p.inactive) {
+      if (isHover && outline) {
         shapes.push({ kind: "circle", center: [p.x, p.y], radius: r + 5, stroke: "text-strong", strokeWidth: 1.5 })
       }
     }
@@ -1183,7 +1199,7 @@ export default plugin.defineWindow((ctx) => {
 
   function findPoint(g: ChartData, x: number, y: number): ChartPoint | null {
     let best: ChartPoint | null = null
-    let bestD = 18 * 18
+    let bestD = 10 * 10
     for (const p of g.points) {
       if (p.inactive) continue
       const dx = p.x - x
@@ -1225,12 +1241,21 @@ export default plugin.defineWindow((ctx) => {
     zoomAt(factor, PAD.l + PLOT_W / 2, PAD.t + PLOT_H / 2)
   }
 
+  function togglePoint(m: ModelWire) {
+    const entry = linked.get(m.modelID)
+    if (entry?.available && !entry.locked) toggleModel(m.provider, entry.id, !entry.enabled)
+  }
+
   function onPointerDown(e: UiEvent) {
-    if (e.button !== undefined && e.button !== "left") return
+    if (e.button !== undefined && e.button !== "left" && e.button !== "right") return
     const g = chartData()
     if (!g.scale || !g.bounds) return
     const { x, y } = eventPoint(e)
     const hit = findPoint(g, x, y)
+    if (e.button === "right") {
+      if (hit && e.inside !== false) togglePoint(hit.m)
+      return
+    }
     if (hit) {
       selectedID = hit.m.modelID
       changed.Fire()
@@ -1321,16 +1346,16 @@ export default plugin.defineWindow((ctx) => {
     const chartH = Math.max(120, Math.round((chartW * H) / W))
 
     const visible = visibleModels()
-    const frontier = frontierModels()
+    const frontier = frontierModels(visible)
     const provs = providerList()
     const activeProv = provs.includes(provider) ? provider : ""
     const inactiveUnplottable = visible.filter(
-      (mm) => !isTextModel(mm) && !(mm.unit === "tokens" && mm.blended !== null && mm.quality > 0),
+      mm => mm.unit !== 'tokens' || mm.blended === null || mm.blended < 0 || mm.quality <= 0,
     )
     const hasInactive = visible.some((mm) => !isTextModel(mm))
-    const tieredCount = models.filter((m) => m.tiered).length
-    const selected = models.find((m) => m.modelID === selectedID) ?? null
-    const hovered = hoverID ? (models.find((m) => m.modelID === hoverID) ?? null) : null
+    const tieredCount = visible.filter((m) => m.tiered).length
+    const selected = visible.find((m) => m.modelID === selectedID) ?? null
+    const hovered = hoverID ? (visible.find((m) => m.modelID === hoverID) ?? null) : null
     const qs = qualitySource ?? DEFAULT_QUALITY_SOURCE
 
     const g = chartData()
@@ -1440,11 +1465,11 @@ export default plugin.defineWindow((ctx) => {
           },
         }),
         ui.checkbox({
-          text: l.tieredOnly,
-          checked: tieredOnly,
-          help: l.tieredOnlyTitle,
+          text: l.excludeTiered,
+          checked: excludeTiered,
+          help: l.excludeTieredTitle,
           onChange: (e) => {
-            tieredOnly = !!e.checked
+            excludeTiered = !!e.checked
             resetFilterView()
             changed.Fire()
           },
@@ -1456,7 +1481,8 @@ export default plugin.defineWindow((ctx) => {
     children.push(
       ui.row({ w: "full", gap: 12, wrap: true, align: "center" }, [
         legendItem(CYAN, l.legendFrontier),
-        legendItem(PURPLE, l.legendTier),
+        !excludeTiered ? legendItem(SURCHARGE, l.legendTier) : null,
+        visible.some(isOff) ? legendItem(DIM, l.legendOff) : null,
         legendItem("text-weaker", l.legendFree),
         textOnly && hasInactive ? legendItem("text-weaker", l.legendInactive, 0.6) : null,
       ]),
@@ -1551,7 +1577,7 @@ export default plugin.defineWindow((ctx) => {
           ]),
         ]),
       )
-    } else {
+    } else if (!inactiveUnplottable.length) {
       children.push(
         ui.box({ w: "full", h: chartH, center: true, fill: "bg-weak", radius: 6 }, [
           ui.text(l.noModels, { size: 12, color: "text-weak" }),
@@ -1559,15 +1585,48 @@ export default plugin.defineWindow((ctx) => {
       )
     }
 
+    // No numeric X coordinate: keep these points separate from the price scale.
+    if (inactiveUnplottable.length) {
+      const cols = Math.max(1, Math.floor(contentW / 18))
+      const rows = Math.ceil(inactiveUnplottable.length / cols)
+      const width = cols * 18
+      const height = rows * 18
+      const hit = (e: UiEvent) => {
+        const x = e.nx ?? -1
+        const y = e.ny ?? -1
+        if (x < 0 || y < 0 || x >= 1 || y >= 1 || e.inside === false) return
+        return inactiveUnplottable[Math.floor(y * rows) * cols + Math.floor(x * cols)]
+      }
+      children.push(ui.text(`${l.inactiveTitle}: ${inactiveUnplottable.length}`, { size: 11, color: 'text-weak' }))
+      children.push(ui.canvas({
+        w: 'full', h: height, viewBox: [width, height], label: l.inactiveTitle,
+        shapes: inactiveUnplottable.map((m, i) => ({
+          kind: 'circle', center: [(i % cols) * 18 + 9, Math.floor(i / cols) * 18 + 9],
+          radius: isOff(m) ? 4 : m.modelID === hoverID || m.modelID === selectedID ? 8 : 6,
+          fill: isOff(m) ? (m.tiered ? DIM_RED : DIM) : m.tiered ? SURCHARGE : m.modelID === selectedID ? AMBER : 'text-weak',
+        })),
+        onPointerMove: e => {
+          const next = hit(e)?.modelID ?? null
+          if (next !== hoverID) { hoverID = next; changed.Fire() }
+        },
+        onPointerDown: e => {
+          const m = hit(e)
+          if (!m) return
+          if (e.button === 'right') togglePoint(m)
+          else if (!e.button || e.button === 'left') selectModel(m.modelID)
+        },
+      }))
+    }
+
     // Hover info / hint
     if (hovered) {
       const hm = hovered
       children.push(
         ui.row({ w: "full", gap: 6, align: "center", wrap: true, pad: 6, radius: 6, fill: "surface-2" }, [
-          ui.text(hm.name, { size: 12, weight: "semibold", color: hm.tiered ? PURPLE : CYAN, wrap: true }),
+          ui.text(hm.name, { size: 12, weight: "semibold", color: hm.tiered ? SURCHARGE : CYAN, wrap: true }),
           ui.text(
             `${hm.provider} · ${l.context} ${hm.context} · ${l.qualityCol} ${hm.quality}/100 · ${l.priceCol} ${
-              (hm.blended ?? 0) <= 0 ? l.freePrice : fmt(hm.blended)
+              hm.unit !== 'tokens' ? '–' : hm.blended === 0 ? l.freePrice : fmt(hm.blended)
             } · ${l.valueCol} ${hm.value !== null ? hm.value.toFixed(1) : "–"} · ${l.discountCol} ${
               hm.discount !== null ? `${hm.discount}%` : "–"
             }`,
@@ -1575,7 +1634,7 @@ export default plugin.defineWindow((ctx) => {
           ),
         ]),
       )
-    } else if (g.scale) {
+    } else if (g.scale || inactiveUnplottable.length) {
       children.push(ui.text(l.clickHint, { size: 11, color: "text-weaker", wrap: true }))
     }
 
@@ -1631,8 +1690,8 @@ export default plugin.defineWindow((ctx) => {
 
       if (m.tiered) {
         card.push(
-          ui.col({ w: "full", gap: 2, pad: 8, radius: 6, fill: "surface-2", border: PURPLE, borderWidth: 1 }, [
-            ui.text(l.tierTitle, { size: 12, weight: "semibold", color: PURPLE }),
+          ui.col({ w: "full", gap: 2, pad: 8, radius: 6, fill: "surface-2", border: SURCHARGE, borderWidth: 1 }, [
+            ui.text(l.tierTitle, { size: 12, weight: "semibold", color: SURCHARGE }),
             ui.text(l.tierDesc, { size: 11, color: "text-base", wrap: true }),
             ui.text(
               `${l.tierThreshold} ${
@@ -1655,7 +1714,7 @@ export default plugin.defineWindow((ctx) => {
             pad: 10,
             radius: 12,
             fill: "surface-1",
-            border: m.tiered ? PURPLE : CYAN,
+            border: m.tiered ? SURCHARGE : CYAN,
             borderWidth: 1,
           },
           card,
@@ -1706,7 +1765,7 @@ export default plugin.defineWindow((ctx) => {
                     `${fm.quality} ${l.pts} · ${fmt(fm.blended)} ${l.per1M}${
                       fm.tiered ? " · " + tierLabel(fm, l.wholeContext) : ""
                     }`,
-                    { size: 11, color: fm.tiered ? PURPLE : "text-weak", tabular: true, wrap: true },
+                    { size: 11, color: fm.tiered ? SURCHARGE : "text-weak", tabular: true, wrap: true },
                   ),
                 ],
               ),
@@ -1717,7 +1776,7 @@ export default plugin.defineWindow((ctx) => {
     )
 
     // Context-tiered list
-    const tieredModels = models
+    const tieredModels = visible
       .filter((mm) => mm.tiered)
       .sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))
     children.push(

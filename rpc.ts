@@ -33,6 +33,7 @@ export interface ProviderWire {
 }
 
 export interface ListOutput {
+  quotes?: PriceWire[]
   providers: ProviderWire[]
   disabledProviders: string[]
   disabledModels: string[]
@@ -72,6 +73,7 @@ const providerWireSchema = {
 const listOutput = {
   type: "object",
   properties: {
+    quotes: { type: "array" },
     providers: { type: "array", items: providerWireSchema },
     disabledProviders: { type: "array", items: { type: "string" } },
     disabledModels: { type: "array", items: { type: "string" } },

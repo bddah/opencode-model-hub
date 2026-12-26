@@ -1,29 +1,52 @@
-# Model Hub для OpenCode V2
+# Model Hub for OpenCode V2
 
-Один пакет на основе [teamo-monitor](https://github.com/bddah/opencode-teamo-monitor) и [model-toggles](https://github.com/bddah/opencode-model-toggles). Открыть панель: `/model-hub` или `Mod+Shift+H`. Интерфейс на русском и английском.
+**English** | [Русский](README.ru.md)
 
-## Установка
+Manage providers and models, track TeamoRouter prices, and compare price and quality on an interactive Pareto chart in OpenCode Desktop. Model Hub combines [teamo-monitor](https://github.com/bddah/opencode-teamo-monitor) and [model-toggles](https://github.com/bddah/opencode-model-toggles).
 
-Установите зависимости в папке проекта (`npm install`). Добавьте запись в массив `plugins` в `~/.config/opencode/opencode.jsonc`, сохранив остальные настройки. Пример для локальной папки:
+## Installation
+
+```sh
+git clone https://github.com/bddah/opencode-model-hub.git ~/.config/opencode/model-hub
+cd ~/.config/opencode/model-hub
+npm install
+```
+
+Add the package to the existing `plugins` array in `~/.config/opencode/opencode.jsonc`:
 
 ```jsonc
 {
   "plugins": [
-    { "package": "E:/YandexDisk/coding_oc/opencode-model-hub", "options": { "intervalMinutes": 20, "notify": "file" } }
+    { "package": "./model-hub", "options": { "intervalMinutes": 20, "notify": "file" } }
   ]
 }
 ```
 
-При переходе отключите `teamo-monitor`, `teamo-pareto` и `model-toggles`, чтобы избежать двойного опроса и наложения выключателей. Новый пакет не импортирует историю, настройки и исключения из старых хранилищ. При необходимости перенесите свои оценки в `quality.json`. Подтвердите доступ GUI к `server-rpc` в Desktop.
+Remove `teamo-monitor`, `teamo-pareto` and `model-toggles` from the plugin list and move their folders outside any auto-loaded `plugins` directory. This prevents duplicate polling and conflicting model settings. Model Hub uses separate storage and does not import history or switches. Copy custom scores into `quality.json` if needed.
 
-## Работа
+Approve `server-rpc` in Desktop. Open the panel with `/model-hub` or `Mod+Shift+H`. The panel supports English and Russian.
 
-- **Каталог**: поиск, управление провайдерами и моделями. У TeamoRouter рядом с моделью указаны входная и выходная цены, качество и скидка. Массовое действие применяется ко всему провайдеру и недоступно при поиске. Сброс снимает только ограничения Model Hub, не меняет конфиг и не очищает историю цен.
-- **Цены и Парето**: выберите точку на графике или строку на границе Парето и переключите модель в карточке. Фильтр «Только доступные в OpenCode» пересчитывает границу для оставшихся моделей. Сопоставление строгое: провайдер `teamorouter` и точный ID модели. Чужие цены другим провайдерам не приписываются. Модели только из прайса можно сравнивать, но не включать.
-- Прайс загружается с `https://teamorouter.com/models` при запуске и затем каждые 20 минут по умолчанию. Сбой загрузки не блокирует каталог. Порог изменения цены по умолчанию 5%, для скидок фиксируется любое изменение. `notify`: `log` (по умолчанию), `file` (report.md) или `off`. Оценки из `quality.json` задаются вручную, неизвестным моделям назначается `fallback`. Синхронизация дополняет этот файл, но не добавляет моделей в OpenCode.
+## Catalog
 
-Инструменты `hub`: `list`, `set_provider`, `set_model`, `set_provider_models`, `reset`, `prices`, `best_value`, `tiered`, `discounts`, `changes`, `status`. Для рейтинга только доступных моделей вызовите `hub.best_value({availableOnly:true})`. Оценка выгоды: `quality / (input + outputWeight * output)`.
+Search by name or ID, switch providers or individual models on and off, or change all models of one provider at once. Bulk actions are disabled during search. Reset clears only Model Hub overrides, not your configuration or price history.
 
-RPC `model-hub`: `list`, `setProvider`, `setModel`, `setProviderModels`, `reset`, `snapshot`, `refresh`, `updateModels`, `tieredPricing`. Схемы в `rpc.ts`.
+The chart includes every provider in your OpenCode catalog. Prices come from OpenCode's per-model costs, with live TeamoRouter prices taking precedence only for matching IDs under `teamorouter`. Models without comparable token prices appear as a separate grid of interactive points below the graph. They are not treated as free or ranked on the frontier. The same model from different providers has independent controls.
 
-Проверка с Node 24: `npm run check` и `npm test`. Интеграционный тест использует тестовый прайс и имитацию API Desktop, не изменяя рабочий каталог.
+## Prices & Pareto
+
+- Left-click a point to open its details. Right-click to toggle an editable model for its provider. You can also use the switch in its card.
+- Disabled points dim and no longer contribute to the frontier. Right-click again to restore a model. Turn off **Available in OpenCode only** to see disabled points and compare models not listed locally.
+- Solid red points without outlines indicate long-context surcharges. Select **No long-context surcharge** to exclude them.
+- Scroll to zoom and drag to pan. Quality scores come from `quality.json`, not live benchmarks. Unknown models use the fallback score. Syncing adds missing scores, not OpenCode models.
+
+## Monitoring and tools
+
+Model Hub checks [TeamoRouter prices](https://teamorouter.com/models) at startup and every 20 minutes by default. It records price changes above 5%, all discount changes, and new or removed models. Set `notify` to `log` (default), `file` (`report.md`) or `off`. The catalog remains usable if pricing is unavailable.
+
+Use `hub.best_value({availableOnly:true})` to rank available TeamoRouter models by `quality / (input + outputWeight * output)`. Other `hub` tools: `list`, `set_provider`, `set_model`, `set_provider_models`, `reset`, `prices`, `tiered`, `discounts`, `changes`, `status`.
+
+The `model-hub` RPC contract in `rpc.ts` exposes `list`, `setProvider`, `setModel`, `setProviderModels`, `reset`, `snapshot`, `refresh`, `updateModels` and `tieredPricing`.
+
+## Development
+
+Use Node.js 24. Run `npm run check` and `npm test`. The integration test uses simulated Desktop services and sample prices without changing your live catalog.

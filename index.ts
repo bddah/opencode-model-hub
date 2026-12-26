@@ -541,11 +541,47 @@ export default Plugin.define({
     // Catalog captured from the provider transform: every provider and its raw
     // models before this plugin's toggles are applied.
     let catalog: CatalogProvider[] = []
+    type Info = ReturnType<ProviderEditor['list']>[number]['models'] extends ReadonlyMap<unknown, infer M> ? M : never
+    const rates = new Map<string, Pick<Info, 'cost' | 'limit' | 'capabilities'>>()
+
+    function remember(provider: string, model: Info) {
+      rates.set(`${provider}/${model.id}`, { cost: model.cost, limit: model.limit, capabilities: model.capabilities })
+    }
+
+    function quotes(providers: ListOutput['providers']): PriceWire[] {
+      const { scores, fallback } = loadQuality()
+      return providers.flatMap(p => p.models.map(m => {
+        const key = `${p.id}/${m.id}`
+        const info = rates.get(key)
+        const costs = info?.cost ?? []
+        const base = costs.find(c => !c.tier)
+        const input = base?.input ?? null
+        const output = base?.output ?? null
+        const blended = input === null || output === null ? null : input + opts.outputWeight * output
+        const quality = scores[key] ?? scores[m.id] ?? scores[m.name] ?? scores[m.name.toLowerCase()] ?? fallback
+        const tiers = costs.flatMap(c => base && c.tier && (c.input > base.input || c.output > base.output) ? [{
+          thresholdTokens: c.tier.size,
+          inputMultiplier: base.input ? c.input / base.input : 1,
+          outputMultiplier: base.output ? c.output / base.output : 1,
+        }] : [])
+        const outputModalities = [...(info?.capabilities?.output ?? [])]
+        return {
+          provider: p.id, modelID: m.id, name: m.name, quality, input, output, blended,
+          value: blended && blended > 0 ? quality / blended : null,
+          context: String(info?.limit?.context ?? '–'), unit: 'tokens', discount: null,
+          cacheIn: base?.cache?.read ?? null, cacheOut: base?.cache?.write ?? null,
+          llm: (!m.type || m.type === 'chat') && isLlmModel('tokens', m.id, m.name, outputModalities),
+          outputModalities, tiered: tiers.length > 0, tiers,
+        }
+      }))
+    }
 
     function onProviderTransform(editor: ProviderEditor) {
       const next: CatalogProvider[] = []
+      rates.clear()
       for (const record of editor.list()) {
         const provider = record.provider
+        for (const model of record.models.values()) remember(provider.id, model)
         next.push({
           id: provider.id,
           name: provider.name || provider.id,
@@ -571,6 +607,7 @@ export default Plugin.define({
 
     function onModelTransform(editor: ModelEditor) {
       for (const model of editor.list()) {
+        remember(model.providerID, model)
         const enabled = model.enabled !== false
         // Once our transform runs last, `enabled` here is the real base value
         // (including config `disabled`) because our own edit is applied after.
@@ -649,7 +686,9 @@ export default Plugin.define({
         // Fall back to configured providers when the provider API is unavailable.
         activeIDs = catalog.filter((p) => p.activation === "enabled").map((p) => p.id)
       }
-      return buildSnapshot(catalog, state, activeIDs)
+      const result = buildSnapshot(catalog, state, activeIDs)
+      result.quotes = quotes(result.providers)
+      return result
     }
 
     async function commit(next: ToggleState, providerChanged: boolean): Promise<ListOutput> {
