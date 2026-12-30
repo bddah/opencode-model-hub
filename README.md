@@ -34,6 +34,10 @@ The chart includes every provider in your OpenCode catalog. Prices come from Ope
 
 ## Prices & Pareto
 
+- Uncheck **Free models** to hide models marked Free in their name or ID, and offers with a weighted price below $0.01. Unknown prices are not zero.
+- **Known token prices only** hides the unpriced grid. **Known quality only** excludes fallback scores marked `≈`. A numeric score in `quality.json` counts as explicit, even if it equals the fallback. Older auto-filled numeric scores cannot be distinguished from manual scores. New unrated entries use `null` until edited.
+- Sync checks the existing JSON before replacing it and saves the previous file as `quality.json.bak`.
+
 - Left-click a point to open its details. Right-click to toggle an editable model for its provider. You can also use the switch in its card.
 - Disabled points dim and no longer contribute to the frontier. Right-click again to restore a model. Turn off **Available in OpenCode only** to see disabled points and compare models not listed locally.
 - Solid red points without outlines indicate long-context surcharges. Select **No long-context surcharge** to exclude them.
@@ -43,7 +47,7 @@ The chart includes every provider in your OpenCode catalog. Prices come from Ope
 
 Model Hub checks [TeamoRouter prices](https://teamorouter.com/models) at startup and every 20 minutes by default. It records price changes above 5%, all discount changes, and new or removed models. Set `notify` to `log` (default), `file` (`report.md`) or `off`. The catalog remains usable if pricing is unavailable.
 
-Use `hub.best_value({availableOnly:true})` to rank available TeamoRouter models by `quality / (input + outputWeight * output)`. Other `hub` tools: `list`, `set_provider`, `set_model`, `set_provider_models`, `reset`, `prices`, `tiered`, `discounts`, `changes`, `status`.
+Use `hub.best_value({availableOnly:true})` to rank available models with comparable prices across all OpenCode providers. In this mode `provider` is an OpenCode provider ID. Without `availableOnly`, the tool uses the live TeamoRouter list and `provider` refers to the vendor. Models are ranked by `quality / (input + outputWeight * output)`. Other `hub` tools: `list`, `set_provider`, `set_model`, `set_provider_models`, `reset`, `prices`, `tiered`, `discounts`, `changes`, `status`.
 
 The `model-hub` RPC contract in `rpc.ts` exposes `list`, `setProvider`, `setModel`, `setProviderModels`, `reset`, `snapshot`, `refresh`, `updateModels` and `tieredPricing`.
 

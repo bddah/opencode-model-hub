@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin"
 import type { ModelEditor } from "@opencode/plugin/promise/model"
 import type { ProviderEditor } from "@opencode/plugin/promise/provider"
-import { readFileSync, writeFileSync, statSync } from "node:fs"
+import { readFileSync, writeFileSync, statSync, renameSync, rmSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { HubRpc, type PriceWire, type ListOutput } from "./rpc.js"
@@ -128,7 +128,7 @@ function normDiscount(d: number | null | undefined): number | null {
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
-const FALLBACK_VERSION = "1.0.0"
+const FALLBACK_VERSION = "1.1.0"
 
 // Версия плагина читается из package.json рядом с index.ts; константа – запасной вариант.
 function readPluginVersion(): string {
@@ -204,6 +204,32 @@ function loadQuality(): { fallback: number; scores: Record<string, number>; sour
     qualityCache ??= { fallback: 70, scores: {}, source: DEFAULT_QUALITY_SOURCE, mtime: 0 }
   }
   return qualityCache
+}
+
+// Null marks a new, unrated entry. A manually assigned 70 is still a real score.
+export function syncQuality(path: string, prices: Pick<Price, 'modelID' | 'name'>[]) {
+  const original = readFileSync(path, 'utf8')
+  const raw = JSON.parse(original)
+  const scores = raw?.scores
+  if (!scores || typeof scores !== 'object' || Array.isArray(scores)) throw new Error('Invalid quality.json: scores')
+  let added = 0
+  for (const { modelID, name } of prices) {
+    if ([`teamorouter/${modelID}`, modelID, name, name.toLowerCase()].some(key => Object.hasOwn(scores, key))) continue
+    Object.defineProperty(scores, modelID, { value: null, enumerable: true })
+    added++
+  }
+  if (!added) return 0
+  const tmp = `${path}.${process.pid}.tmp`
+  writeFileSync(tmp, JSON.stringify(raw, null, 2) + '\n', { flag: 'wx' })
+  try {
+    if (readFileSync(path, 'utf8') !== original) throw new Error('quality.json changed during sync')
+    writeFileSync(`${path}.bak`, original)
+    renameSync(tmp, path)
+    qualityCache = null
+  } finally {
+    rmSync(tmp, { force: true })
+  }
+  return added
 }
 
 function parseNum(text: string | null | undefined): number | null {
@@ -464,10 +490,10 @@ async function fetchPricing(url: string, outputWeight: number, timeoutMs: number
 // ---------------------------------------------------------------------------
 
 function tierNote(p: Price): string {
-  const t = p.tiers?.[0]
-  if (!t) return ""
-  const th = t.thresholdTokens ? `>${formatCtx(t.thresholdTokens)}` : "весь контекст"
-  return `${th}: in ×${t.inputMultiplier}, out ×${t.outputMultiplier}`
+  return p.tiers.map(t => {
+    const th = t.thresholdTokens ? `>${formatCtx(t.thresholdTokens)}` : 'весь контекст'
+    return `${th}: in ×${t.inputMultiplier}, out ×${t.outputMultiplier}`
+  }).join(' · ')
 }
 
 function effectiveForContext(p: Price, contextTokens: number): { input: number | null; output: number | null } {
@@ -475,8 +501,9 @@ function effectiveForContext(p: Price, contextTokens: number): { input: number |
   let outMul = 1
   for (const t of p.tiers) {
     if (t.thresholdTokens === null || contextTokens > t.thresholdTokens) {
-      inMul *= t.inputMultiplier
-      outMul *= t.outputMultiplier
+      // OpenCode tiers are absolute rates relative to base, not cumulative.
+      inMul = t.inputMultiplier
+      outMul = t.outputMultiplier
     }
   }
   return {
@@ -489,11 +516,9 @@ function effectiveForContext(p: Price, contextTokens: number): { input: number |
 // Value / ranking
 // ---------------------------------------------------------------------------
 
-function isFreeModel(p: Price): boolean {
-  if (p.name.toLowerCase().includes("free")) return true
-  const blend = p.blended
-  if (blend !== null && blend < 0.01) return true // ~near-free pricing
-  return false
+function isFreeModel(p: Pick<Price, 'modelID' | 'name' | 'blended'>): boolean {
+  return /(?:^|[^a-z0-9])free(?:$|[^a-z0-9])/i.test(`${p.modelID} ${p.name}`) ||
+    (p.blended !== null && p.blended >= 0 && p.blended < 0.01)
 }
 
 function rankByValue(prices: Price[], limit: number, includeNonTokens: boolean, minQuality: number, excludeFree: boolean): Price[] {
@@ -558,15 +583,18 @@ export default Plugin.define({
         const input = base?.input ?? null
         const output = base?.output ?? null
         const blended = input === null || output === null ? null : input + opts.outputWeight * output
-        const quality = scores[key] ?? scores[m.id] ?? scores[m.name] ?? scores[m.name.toLowerCase()] ?? fallback
+        const score = scores[key] ?? scores[m.id] ?? scores[m.name] ?? scores[m.name.toLowerCase()]
+        const quality = score ?? fallback
         const tiers = costs.flatMap(c => base && c.tier && (c.input > base.input || c.output > base.output) ? [{
           thresholdTokens: c.tier.size,
           inputMultiplier: base.input ? c.input / base.input : 1,
           outputMultiplier: base.output ? c.output / base.output : 1,
-        }] : [])
+        }] : []).sort((a, b) => a.thresholdTokens - b.thresholdTokens)
         const outputModalities = [...(info?.capabilities?.output ?? [])]
         return {
           provider: p.id, modelID: m.id, name: m.name, quality, input, output, blended,
+          free: isFreeModel({ modelID: m.id, name: m.name, blended }), knownQuality: score != null,
+          outputWeight: opts.outputWeight,
           value: blended && blended > 0 ? quality / blended : null,
           context: String(info?.limit?.context ?? '–'), unit: 'tokens', discount: null,
           cacheIn: base?.cache?.read ?? null, cacheOut: base?.cache?.write ?? null,
@@ -727,7 +755,7 @@ export default Plugin.define({
     async function setModel(providerID: string, modelID: string, enabled: boolean): Promise<ListOutput> {
       await ensureCatalog()
       const { model } = requireModel(providerID, modelID)
-      if (enabled && !model.baseEnabled) {
+      if (!model.baseEnabled) {
         throw new Error(`Модель ${providerID}/${modelID} выключена в конфигурации и не может быть включена плагином`)
       }
       return commit(setModelDisabled(state, providerID, modelID, !enabled), false)
@@ -736,7 +764,7 @@ export default Plugin.define({
     async function setProviderModels(providerID: string, enabled: boolean): Promise<ListOutput> {
       await ensureCatalog()
       const provider = requireProvider(providerID)
-      const ids = provider.models.filter((m) => (enabled ? m.baseEnabled : true)).map((m) => m.id)
+      const ids = provider.models.filter(m => enabled || m.baseEnabled).map(m => m.id)
       return commit(setProviderModelsDisabled(state, providerID, ids, !enabled), false)
     }
 
@@ -772,6 +800,7 @@ export default Plugin.define({
       fetchTimeoutMs: number
       notify: "log" | "file" | "off"
     }
+    if (!Number.isFinite(opts.outputWeight) || opts.outputWeight < 0) opts.outputWeight = 1
     if (!Number.isInteger(opts.maxSnapshots) || opts.maxSnapshots < 1) opts.maxSnapshots = 200
     if (!Number.isFinite(opts.intervalMinutes) || opts.intervalMinutes < 1 || opts.intervalMinutes > 35791) opts.intervalMinutes = 20
     const reportPath = join(__dirname, "report.md")
@@ -813,7 +842,12 @@ export default Plugin.define({
           }
           const th = opts.changeThresholdPct
           const check = (field: "input" | "output", before: number | null, after: number | null) => {
-            if (before === null || after === null || before === 0) return
+            if (before === null || after === null || before === after) return
+            if (before === 0) {
+              changes.push({ at: now, modelID: p.modelID, name: p.name, field, before, after, pct: null,
+                note: `${p.name}: ${field} 0 → ${after}` })
+              return
+            }
             const pct = ((after - before) / before) * 100
             if (Math.abs(pct) >= th) {
               changes.push({ at: now, modelID: p.modelID, name: p.name, field, before, after, pct, note: `${p.name}: ${field} ${before} → ${after} (${pct >= 0 ? "+" : ""}${pct.toFixed(1)}%)` })
@@ -898,7 +932,7 @@ export default Plugin.define({
       const parts: string[] = []
       parts.push(`# TeamoRouter мониторинг – ${new Date().toLocaleString("ru-RU")}`)
       parts.push("")
-      parts.push("## Топ по цене/качеству (качество / $ за 1M вход+выход)")
+      parts.push(`## Топ по цене/качеству (качество / $ за 1M: вход + ${opts.outputWeight} × выход)`)
       parts.push(formatValueTable(top))
       parts.push("")
       const discounted = prices
@@ -935,17 +969,22 @@ export default Plugin.define({
     // --- tools --------------------------------------------------------------
 
     function toWire(p: Price): PriceWire {
+      const { scores, fallback } = loadQuality()
+      const score = scores[`teamorouter/${p.modelID}`] ?? scores[p.modelID] ?? scores[p.name] ?? scores[p.name.toLowerCase()]
+      const quality = score ?? fallback
+      const blended = p.input === null || p.output === null ? null : p.input + opts.outputWeight * p.output
       return {
+        free: isFreeModel({ ...p, blended }), knownQuality: score != null, outputWeight: opts.outputWeight,
         modelID: p.modelID,
         name: cleanModelName(p.name),
         provider: normalizeProvider(p.provider),
-        quality: p.quality,
+        quality,
         input: p.input,
         output: p.output,
         cacheIn: p.cacheIn,
         cacheOut: p.cacheOut,
-        blended: p.blended,
-        value: p.value,
+        blended,
+        value: blended && blended > 0 ? quality / blended : null,
         discount: p.discount,
         context: p.context,
         unit: p.unit,
@@ -993,22 +1032,7 @@ export default Plugin.define({
       },
       updateModels: async (_input, context) => {
         const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, opts.fetchTimeoutMs, context.signal)
-        // Синхронизируем карту качества: новые модели получают fallback-оценку.
-        const qPath = join(__dirname, "quality.json")
-        let raw: { fallback: number; scores: Record<string, number> }
-        try {
-          raw = JSON.parse(readFileSync(qPath, "utf8")) as { fallback: number; scores: Record<string, number> }
-        } catch {
-          raw = { fallback: loadQuality().fallback, scores: { ...loadQuality().scores } }
-        }
-        let added = 0
-        for (const p of prices) {
-          if (raw.scores[p.modelID] === undefined && raw.scores[p.name] === undefined && raw.scores[p.name.toLowerCase()] === undefined) {
-            raw.scores[p.modelID] = raw.fallback
-            added++
-          }
-        }
-        if (added) writeFileSync(qPath, JSON.stringify(raw, null, 2), "utf8")
+        const added = syncQuality(join(__dirname, 'quality.json'), prices)
         await persistPrices(prices, true)
         return { added, total: prices.length, at: Date.now() }
       },
@@ -1193,11 +1217,11 @@ export default Plugin.define({
         ...toolBase,
         name: "best_value",
         description:
-          "Показать топ-N моделей TeamoRouter по соотношению цена/качество. Тянет свежие цены с teamorouter.com. value = quality / (input + outputWeight*output) за 1M токенов; качество из локальной карты (quality.json).",
+          "Топ-N по цене/качеству. По умолчанию свежий прайс TeamoRouter; availableOnly: true – каталог OpenCode и последний прайс. value = quality / (input + outputWeight*output) за 1M токенов; качество из локальной карты (quality.json).",
         input: {
           type: "object",
           properties: {
-            availableOnly: { type: "boolean", description: "Только доступные модели teamorouter в OpenCode" },
+            availableOnly: { type: "boolean", description: "Рейтинг доступных моделей всех провайдеров OpenCode с известной ценой; provider задаёт ID провайдера OpenCode" },
             limit: { type: "number", description: "Сколько моделей показать (по умолчанию 10)" },
             provider: { type: "string", description: "Фильтр по провайдеру, напр. OpenAI, Anthropic, Google, DeepSeek" },
             includeNonTokens: { type: "boolean", description: "Включать image/task-модели (по умолчанию нет)" },
@@ -1211,16 +1235,25 @@ export default Plugin.define({
           const input = priceFilters(raw)
           const { signal } = context
           const limit = input.limit ?? opts.defaultLimit
-          const prices = await fetchPricing(opts.fetchUrl, opts.outputWeight, opts.fetchTimeoutMs, signal)
-          let filtered = input.provider
-            ? prices.filter((p) => p.provider.toLowerCase() === String(input.provider).toLowerCase())
-            : prices
+          let filtered: Price[]
           if (input.availableOnly) {
             const catalog = await enqueue(() => snapshot())
-            const router = catalog.providers.find(p => p.id === "teamorouter" && p.available)
-            const ids = new Set(router?.models.filter(m => m.enabled).map(m => m.id))
-            filtered = filtered.filter(p => ids.has(p.modelID))
+            const ids = new Set(catalog.providers.filter(p => p.available).flatMap(p =>
+              p.models.filter(m => m.enabled).map(m => `${p.id}/${m.id}`)))
+            const quotes = new Map(catalog.quotes?.map(q => [`${q.provider}/${q.modelID}`, q]))
+            if (catalog.providers.some(p => p.id === 'teamorouter' && p.available)) {
+              const latest = (await loadSnapshots()).at(-1)?.prices ?? await fetchPricing(opts.fetchUrl, opts.outputWeight, opts.fetchTimeoutMs, signal)
+              for (const p of latest) quotes.set(`teamorouter/${p.modelID}`, { ...toWire(p), provider: 'teamorouter' })
+            }
+            filtered = []
+            for (const [key, q] of quotes) {
+              if (!ids.has(key) || q.value === null) continue
+              filtered.push({ ...q, unit: q.unit as Price['unit'], available: true, listInput: null, listOutput: null })
+            }
+          } else {
+            filtered = await fetchPricing(opts.fetchUrl, opts.outputWeight, opts.fetchTimeoutMs, signal)
           }
+          if (input.provider) filtered = filtered.filter(p => p.provider.toLowerCase() === input.provider?.toLowerCase())
           if (typeof input.contextTokens === "number" && input.contextTokens > 0) {
             filtered = filtered.map((p) => {
               const eff = effectiveForContext(p, input.contextTokens as number)
@@ -1235,7 +1268,7 @@ export default Plugin.define({
             input.minQuality ?? opts.minQuality,
             !(input.includeFree ?? !opts.excludeFree),
           )
-          const header = `Цены: ${new Date().toISOString()}\nvalue = quality / (input + output) $ за 1M токенов${typeof input.contextTokens === "number" ? `\nЦены пересчитаны для контекста > ${input.contextTokens} токенов (тарифы по контексту учтены)` : ""}\n\n`
+          const header = `Цены: ${new Date().toISOString()}\nvalue = quality / (input + ${opts.outputWeight} × output) $ за 1M токенов${typeof input.contextTokens === "number" ? `\nЦены пересчитаны для контекста > ${input.contextTokens} токенов (тарифы по контексту учтены)` : ""}\n\n`
           return { content: header + formatValueTable(top) }
         },
       })

@@ -107,6 +107,9 @@ const modelInput = {
 
 // Wire format of a model row sent to the GUI.
 export interface PriceWire {
+  free: boolean
+  knownQuality: boolean
+  outputWeight: number
   modelID: string
   name: string
   provider: string

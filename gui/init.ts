@@ -12,6 +12,9 @@ interface Tier {
 }
 
 interface ModelWire {
+  free: boolean
+  knownQuality: boolean
+  outputWeight: number
   modelID: string
   name: string
   provider: string
@@ -301,25 +304,17 @@ const fmtCtx = (tokens: number | null) => {
 const fmtMul = (n: number) => `×${String(n).replace(/\.0+$/, "")}`
 
 const tierLabel = (m: ModelWire, wholeContext: string): string => {
-  const t = m.tiers?.[0]
-  if (!t) return ""
-  const th = t.thresholdTokens ? `>${fmtCtx(t.thresholdTokens)}` : wholeContext
-  return `${th}: in ${fmtMul(t.inputMultiplier)}, out ${fmtMul(t.outputMultiplier)}`
+  return m.tiers.map(t => {
+    const th = t.thresholdTokens ? `>${fmtCtx(t.thresholdTokens)}` : wholeContext
+    return `${th}: in ${fmtMul(t.inputMultiplier)}, out ${fmtMul(t.outputMultiplier)}`
+  }).join(' · ')
 }
 
 // Множители для примера с контекстом 500K (совпадает с карточкой модели).
-const tierMulIn = (m: ModelWire) => {
-  const t = m.tiers?.[0]
-  return t && (!t.thresholdTokens || 500_000 > t.thresholdTokens) ? t.inputMultiplier : 1
-}
-const tierMulOut = (m: ModelWire) => {
-  const t = m.tiers?.[0]
-  return t && (!t.thresholdTokens || 500_000 > t.thresholdTokens) ? t.outputMultiplier : 1
-}
-
 const tierExample = (m: ModelWire, template: (a: string, b: string) => string): string => {
-  const inV = m.input !== null ? fmt(m.input * tierMulIn(m)) : "–"
-  const outV = m.output !== null ? fmt(m.output * tierMulOut(m)) : "–"
+  const t = m.tiers.filter(t => (t.thresholdTokens ?? 0) < 500_000).pop()
+  const inV = m.input !== null ? fmt(m.input * (t?.inputMultiplier ?? 1)) : "–"
+  const outV = m.output !== null ? fmt(m.output * (t?.outputMultiplier ?? 1)) : "–"
   return template(inV, outV)
 }
 
@@ -414,6 +409,9 @@ export default plugin.defineWindow((ctx) => {
   let selectedID: string | null = null
   let hoverID: string | null = null
   let showFree = true
+  let knownQualityOnly = false
+  let pricedOnly = false
+  let hasToggles = false
   let textOnly = false
   let excludeTiered = false
   let provider = ""
@@ -539,6 +537,7 @@ export default plugin.defineWindow((ctx) => {
   function applyCatalog(data: ListOutput | undefined | null) {
     if (!data || !Array.isArray(data.providers)) return
     providers = data.providers
+    hasToggles = data.disabledProviders.length > 0 || data.disabledModels.length > 0
     linked.clear()
     for (const p of providers) {
       for (const m of p.models) linked.set(`${p.id}/${m.id}`, { ...m, available: p.available })
@@ -642,7 +641,6 @@ export default plugin.defineWindow((ctx) => {
     const totalModels = providers.reduce((n, p) => n + p.models.length, 0)
     const enabledModels = providers.reduce((n, p) => n + (p.available ? p.models.filter((m) => m.enabled).length : 0), 0)
     const offProviders = providers.filter((p) => p.disabled).length
-    const hasToggles = providers.some((p) => (p.disabled && !p.locked) || p.models.some((m) => m.disabled))
 
     children.push(
       ui.col({ w: "full", gap: 6 }, [
@@ -795,10 +793,14 @@ export default plugin.defineWindow((ctx) => {
     models = Array.from(prices.values())
   }
 
+  function scoreLabel(m: ModelWire) {
+    return m.knownQuality ? String(m.quality) : `≈${m.quality}`
+  }
+
   function priceLabel(m: ModelWire) {
     const unit = m.unit === "tokens" ? (lang === "ru" ? "1 млн токенов" : "1M tokens") : m.unit
     const discount = m.discount ? " · -" + m.discount + "%" : ""
-    return "↑ " + fmt(m.input) + "  ↓ " + fmt(m.output) + " / " + unit + " · " + m.quality + "/100" + discount
+    return "↑ " + fmt(m.input) + "  ↓ " + fmt(m.output) + " / " + unit + " · " + scoreLabel(m) + "/100" + discount
   }
 
   function availability(m: ModelWire): UiNode {
@@ -825,7 +827,9 @@ export default plugin.defineWindow((ctx) => {
 
   function baseModels(): ModelWire[] {
     let list = availableOnly ? models.filter(m => linked.has(m.modelID) && !isOff(m)) : models
-    if (!showFree) list = list.filter(m => m.blended !== 0)
+    if (!showFree) list = list.filter(m => !m.free)
+    if (knownQualityOnly) list = list.filter(m => m.knownQuality)
+    if (pricedOnly) list = list.filter(m => m.blended !== null && m.blended >= 0 && m.unit === 'tokens')
     if (excludeTiered) list = list.filter((m) => !m.tiered)
     return list
   }
@@ -956,26 +960,20 @@ export default plugin.defineWindow((ctx) => {
 
     // Неактивные рисуем первыми, чтобы активные точки были поверх.
     raw.sort((a, b) => Number(b.inactive) - Number(a.inactive))
-    const groups = new Map<string, typeof raw>()
-    for (const p of raw) {
-      const key = `${p.x0.toFixed(0)}:${p.y0.toFixed(0)}`
-      const arr = groups.get(key) ?? []
-      arr.push(p)
-      groups.set(key, arr)
-    }
     const points: ChartPoint[] = []
-    for (const arr of groups.values()) {
-      const n = arr.length
-      arr.forEach((p, i) => {
-        // Разводим совпадающие координаты, чтобы точки не лежали друг на друге.
-        const cols = Math.ceil(Math.sqrt(n))
-        const rows = Math.ceil(n / cols)
-        const left = Math.max(PAD.l, Math.min(W - PAD.r - (cols - 1) * 12, p.x0 - (cols - 1) * 6))
-        const top = Math.max(PAD.t, Math.min(H - PAD.b - (rows - 1) * 12, p.y0 - (rows - 1) * 6))
-        const x = left + (i % cols) * 12
-        const y = top + Math.floor(i / cols) * 12
-        points.push({ m: p.m, x, y, frontier: p.frontier, inactive: p.inactive })
-      })
+    // Keep distinct hit targets across neighbouring groups, not just exact ties.
+    for (const p of raw) {
+      let x = p.x0, y = p.y0
+      for (let i = 0; i < 128; i++) {
+        const radius = 13 * Math.sqrt(i)
+        const cx = p.x0 + radius * Math.cos(i * 2.4)
+        const cy = p.y0 + radius * Math.sin(i * 2.4)
+        if (!inPlot(cx, cy) || points.some(q => (q.x - cx) ** 2 + (q.y - cy) ** 2 < 144)) continue
+        x = cx
+        y = cy
+        break
+      }
+      points.push({ m: p.m, x, y, frontier: p.frontier, inactive: p.inactive })
     }
 
     const span = v.logMax - v.logMin
@@ -1166,9 +1164,9 @@ export default plugin.defineWindow((ctx) => {
       let color: Color = (p.m.blended ?? 1) <= 0 ? "text-weaker" : "text-weak"
       if (p.frontier) color = CYAN
       if (isSelected) color = AMBER
-      if (p.inactive) color = "text-weaker"
       if (p.m.tiered) color = SURCHARGE
       if (off) color = p.m.tiered ? DIM_RED : DIM
+      if (p.inactive) color = DIM
       const r = off || p.inactive ? 5 : isSelected ? 9 : p.frontier ? 7.5 : 6
       shapes.push({
         kind: "circle",
@@ -1201,7 +1199,6 @@ export default plugin.defineWindow((ctx) => {
     let best: ChartPoint | null = null
     let bestD = 10 * 10
     for (const p of g.points) {
-      if (p.inactive) continue
       const dx = p.x - x
       const dy = p.y - y
       const d = dx * dx + dy * dy
@@ -1210,7 +1207,7 @@ export default plugin.defineWindow((ctx) => {
         best = p
       }
     }
-    return best
+    return best?.inactive ? null : best
   }
 
   function zoomAt(factor: number, vx: number, vy: number) {
@@ -1353,7 +1350,9 @@ export default plugin.defineWindow((ctx) => {
       mm => mm.unit !== 'tokens' || mm.blended === null || mm.blended < 0 || mm.quality <= 0,
     )
     const hasInactive = visible.some((mm) => !isTextModel(mm))
-    const tieredCount = visible.filter((m) => m.tiered).length
+    const tieredCount = visible.filter(m => m.tiered && (!textOnly || isTextModel(m))).length
+    const weight = models[0]?.outputWeight ?? 1
+    const formula = lang === 'ru' ? `вход + ${weight} × выход` : `input + ${weight} × output`
     const selected = visible.find((m) => m.modelID === selectedID) ?? null
     const hovered = hoverID ? (visible.find((m) => m.modelID === hoverID) ?? null) : null
     const qs = qualitySource ?? DEFAULT_QUALITY_SOURCE
@@ -1446,6 +1445,16 @@ export default plugin.defineWindow((ctx) => {
     children.push(
       ui.row({ w: "full", gap: 12, wrap: true, align: "center" }, [
         ui.checkbox({
+          text: lang === 'ru' ? 'Только с известной оценкой' : 'Known quality only',
+          checked: knownQualityOnly,
+          onChange: e => { knownQualityOnly = !!e.checked; resetFilterView(); changed.Fire() },
+        }),
+        ui.checkbox({
+          text: lang === 'ru' ? 'Только с ценой за токены' : 'Known token prices only',
+          checked: pricedOnly,
+          onChange: e => { pricedOnly = !!e.checked; resetFilterView(); changed.Fire() },
+        }),
+        ui.checkbox({
           text: l.free,
           checked: showFree,
           onChange: (e) => {
@@ -1460,6 +1469,7 @@ export default plugin.defineWindow((ctx) => {
           help: l.textOnlyTitle,
           onChange: (e) => {
             textOnly = !!e.checked
+            if (textOnly && selected && !isTextModel(selected)) selectedID = null
             resetFilterView()
             changed.Fire()
           },
@@ -1572,7 +1582,7 @@ export default plugin.defineWindow((ctx) => {
                 onScroll,
               }),
               ui.box({ w: "full", h: 14 }, xLabels),
-              ui.text(l.priceAxis, { size: 10, color: "text-weaker", textAlign: "center", w: "full" }),
+              ui.text(l.priceAxis.replace(/вход \+ выход|input \+ output/, formula), { size: 10, color: "text-weaker", textAlign: "center", w: "full" }),
             ]),
           ]),
         ]),
@@ -1595,7 +1605,8 @@ export default plugin.defineWindow((ctx) => {
         const x = e.nx ?? -1
         const y = e.ny ?? -1
         if (x < 0 || y < 0 || x >= 1 || y >= 1 || e.inside === false) return
-        return inactiveUnplottable[Math.floor(y * rows) * cols + Math.floor(x * cols)]
+        const m = inactiveUnplottable[Math.floor(y * rows) * cols + Math.floor(x * cols)]
+        return m && (!textOnly || isTextModel(m)) ? m : undefined
       }
       children.push(ui.text(`${l.inactiveTitle}: ${inactiveUnplottable.length}`, { size: 11, color: 'text-weak' }))
       children.push(ui.canvas({
@@ -1603,7 +1614,7 @@ export default plugin.defineWindow((ctx) => {
         shapes: inactiveUnplottable.map((m, i) => ({
           kind: 'circle', center: [(i % cols) * 18 + 9, Math.floor(i / cols) * 18 + 9],
           radius: isOff(m) ? 4 : m.modelID === hoverID || m.modelID === selectedID ? 8 : 6,
-          fill: isOff(m) ? (m.tiered ? DIM_RED : DIM) : m.tiered ? SURCHARGE : m.modelID === selectedID ? AMBER : 'text-weak',
+          fill: textOnly && !isTextModel(m) ? DIM : isOff(m) ? (m.tiered ? DIM_RED : DIM) : m.tiered ? SURCHARGE : m.modelID === selectedID ? AMBER : 'text-weak',
         })),
         onPointerMove: e => {
           const next = hit(e)?.modelID ?? null
@@ -1625,7 +1636,7 @@ export default plugin.defineWindow((ctx) => {
         ui.row({ w: "full", gap: 6, align: "center", wrap: true, pad: 6, radius: 6, fill: "surface-2" }, [
           ui.text(hm.name, { size: 12, weight: "semibold", color: hm.tiered ? SURCHARGE : CYAN, wrap: true }),
           ui.text(
-            `${hm.provider} · ${l.context} ${hm.context} · ${l.qualityCol} ${hm.quality}/100 · ${l.priceCol} ${
+            `${hm.provider} · ${l.context} ${hm.context} · ${l.qualityCol} ${scoreLabel(hm)}/100 · ${l.priceCol} ${
               hm.unit !== 'tokens' ? '–' : hm.blended === 0 ? l.freePrice : fmt(hm.blended)
             } · ${l.valueCol} ${hm.value !== null ? hm.value.toFixed(1) : "–"} · ${l.discountCol} ${
               hm.discount !== null ? `${hm.discount}%` : "–"
@@ -1662,6 +1673,7 @@ export default plugin.defineWindow((ctx) => {
       const metricRows: Array<[string, UiNode]> = [
         [
           l.cQuality,
+          !m.knownQuality ? ui.text(`${scoreLabel(m)} / 100 · ${lang === 'ru' ? 'базовая оценка' : 'fallback'}`, { size: 12 }) :
           ui.rich([{ text: `${m.quality} / 100`, href: qs.url, underline: true, color: "text-interactive" }], {
             size: 12,
             tabular: true,
@@ -1674,7 +1686,7 @@ export default plugin.defineWindow((ctx) => {
         ],
         [l.cInput, ui.text(fmt(m.input), { size: 12, tabular: true })],
         [l.cOutput, ui.text(fmt(m.output), { size: 12, tabular: true })],
-        [l.cTotal, ui.text(fmt(m.blended), { size: 12, tabular: true })],
+        [weight === 1 ? l.cTotal : formula, ui.text(fmt(m.blended), { size: 12, tabular: true })],
         [l.cValue, ui.text(m.value !== null ? m.value.toFixed(1) : "–", { size: 12, tabular: true })],
         [l.cDiscount, ui.text(m.discount !== null ? `${m.discount}%` : "–", { size: 12, tabular: true })],
         [l.cContext, ui.text(m.context, { size: 12, tabular: true })],
@@ -1694,11 +1706,7 @@ export default plugin.defineWindow((ctx) => {
             ui.text(l.tierTitle, { size: 12, weight: "semibold", color: SURCHARGE }),
             ui.text(l.tierDesc, { size: 11, color: "text-base", wrap: true }),
             ui.text(
-              `${l.tierThreshold} ${
-                m.tiers?.[0]?.thresholdTokens ? `>${fmtCtx(m.tiers[0].thresholdTokens)}` : "–"
-              } · in ${fmtMul(m.tiers?.[0]?.inputMultiplier ?? 1)} · out ${fmtMul(
-                m.tiers?.[0]?.outputMultiplier ?? 1,
-              )}`,
+              `${l.tierThreshold} ${tierLabel(m, l.wholeContext)}`,
               { size: 11, tabular: true, wrap: true },
             ),
             ui.text(tierExample(m, l.tierExample), { size: 11, color: "text-weak", wrap: true }),
@@ -1762,7 +1770,7 @@ export default plugin.defineWindow((ctx) => {
                     grow: 1,
                   }),
                   ui.text(
-                    `${fm.quality} ${l.pts} · ${fmt(fm.blended)} ${l.per1M}${
+                    `${scoreLabel(fm)} ${l.pts} · ${fmt(fm.blended)} ${l.per1M}${
                       fm.tiered ? " · " + tierLabel(fm, l.wholeContext) : ""
                     }`,
                     { size: 11, color: fm.tiered ? SURCHARGE : "text-weak", tabular: true, wrap: true },
@@ -1777,7 +1785,7 @@ export default plugin.defineWindow((ctx) => {
 
     // Context-tiered list
     const tieredModels = visible
-      .filter((mm) => mm.tiered)
+      .filter(mm => mm.tiered && (!textOnly || isTextModel(mm)))
       .sort((a, b) => (a.blended ?? Infinity) - (b.blended ?? Infinity))
     children.push(
       ui.collapsible(

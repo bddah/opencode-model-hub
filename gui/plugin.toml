@@ -1,6 +1,6 @@
 id = "model-hub"
 name = "Model Hub"
-version = "1.0.0"
+version = "1.1.0"
 contract = "1.22"
 entry = "init.ts"
 description = "Manage providers and compare TeamoRouter pricing and quality"

@@ -1,3 +1,5 @@
 node_modules/
 report.md
+quality.json.bak
+quality.json.*.tmp
 *.log
