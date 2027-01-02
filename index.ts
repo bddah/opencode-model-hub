@@ -53,6 +53,20 @@ function readOptionalString(input: unknown, key: string): string | undefined {
   return typeof v === "string" && v.length > 0 ? v : undefined
 }
 
+// TeamoRouter can be configured under any provider id (e.g. `teamo`), so match
+// it by id, display name or API base URL instead of only `teamorouter`.
+export function isTeamoRouterProvider(p: { id: string; name?: string | null; settings?: unknown }): boolean {
+  if (p.id === "teamorouter" || p.id === "teamo") return true
+  if (/teamorouter/i.test(p.name ?? "")) return true
+  const settings = p.settings && typeof p.settings === "object" ? (p.settings as Record<string, unknown>) : null
+  return typeof settings?.baseURL === "string" && /teamorouter/i.test(settings.baseURL)
+}
+
+// TeamoRouter model IDs may carry a context suffix in OpenCode config (e.g. `kimi-k3.1-pro[1M]`).
+function priceModelID(id: string): string {
+  return id.replace(/\[[^\]]+\]\s*$/, "")
+}
+
 
 // ---------------------------------------------------------------------------
 // Types
@@ -568,37 +582,50 @@ export default Plugin.define({
     let catalog: CatalogProvider[] = []
     type Info = ReturnType<ProviderEditor['list']>[number]['models'] extends ReadonlyMap<unknown, infer M> ? M : never
     const rates = new Map<string, Pick<Info, 'cost' | 'limit' | 'capabilities'>>()
+    const teamoProviderIDs = new Set<string>()
 
     function remember(provider: string, model: Info) {
       rates.set(`${provider}/${model.id}`, { cost: model.cost, limit: model.limit, capabilities: model.capabilities })
     }
 
-    function quotes(providers: ListOutput['providers']): PriceWire[] {
+    function quotes(providers: ListOutput['providers'], teamoPrices: Price[] = []): PriceWire[] {
       const { scores, fallback } = loadQuality()
+      const teamoByExact = new Map(teamoPrices.map(p => [p.modelID, p]))
+      const teamoByID = new Map(teamoPrices.map(p => [priceModelID(p.modelID).toLowerCase(), p]))
       return providers.flatMap(p => p.models.map(m => {
         const key = `${p.id}/${m.id}`
         const info = rates.get(key)
+        const teamo = teamoProviderIDs.has(p.id) || isTeamoRouterProvider(p)
+          ? teamoByExact.get(m.id) ?? teamoByID.get(priceModelID(m.id).toLowerCase())
+          : undefined
         const costs = info?.cost ?? []
         const base = costs.find(c => !c.tier)
-        const input = base?.input ?? null
-        const output = base?.output ?? null
+        const input = teamo ? teamo.input : base?.input ?? null
+        const output = teamo ? teamo.output : base?.output ?? null
         const blended = input === null || output === null ? null : input + opts.outputWeight * output
         const score = scores[key] ?? scores[m.id] ?? scores[m.name] ?? scores[m.name.toLowerCase()]
-        const quality = score ?? fallback
-        const tiers = costs.flatMap(c => base && c.tier && (c.input > base.input || c.output > base.output) ? [{
-          thresholdTokens: c.tier.size,
-          inputMultiplier: base.input ? c.input / base.input : 1,
-          outputMultiplier: base.output ? c.output / base.output : 1,
-        }] : []).sort((a, b) => a.thresholdTokens - b.thresholdTokens)
-        const outputModalities = [...(info?.capabilities?.output ?? [])]
+        const quality = score ?? teamo?.quality ?? fallback
+        const tiers = teamo
+          ? teamo.tiers.map(t => ({ ...t }))
+          : costs.flatMap(c => base && c.tier && (c.input > base.input || c.output > base.output) ? [{
+              thresholdTokens: c.tier.size,
+              inputMultiplier: base.input ? c.input / base.input : 1,
+              outputMultiplier: base.output ? c.output / base.output : 1,
+            }] : []).sort((a, b) => a.thresholdTokens - b.thresholdTokens)
+        const outputModalities = teamo?.outputModalities?.length ? teamo.outputModalities : [...(info?.capabilities?.output ?? [])]
+        const name = teamo?.name || m.name
         return {
-          provider: p.id, modelID: m.id, name: m.name, quality, input, output, blended,
-          free: isFreeModel({ modelID: m.id, name: m.name, blended }), knownQuality: score != null,
+          provider: p.id, modelID: m.id, name, quality, input, output, blended,
+          free: isFreeModel({ modelID: m.id, name, blended }), knownQuality: score != null,
           outputWeight: opts.outputWeight,
           value: blended && blended > 0 ? quality / blended : null,
-          context: String(info?.limit?.context ?? '–'), unit: 'tokens', discount: null,
-          cacheIn: base?.cache?.read ?? null, cacheOut: base?.cache?.write ?? null,
-          llm: (!m.type || m.type === 'chat') && isLlmModel('tokens', m.id, m.name, outputModalities),
+          context: teamo ? teamo.context : String(info?.limit?.context ?? '–'), unit: 'tokens',
+          discount: teamo ? teamo.discount : null,
+          cacheIn: teamo ? teamo.cacheIn : base?.cache?.read ?? null,
+          cacheOut: teamo ? teamo.cacheOut : base?.cache?.write ?? null,
+          llm: teamo && typeof teamo.llm === 'boolean'
+            ? teamo.llm
+            : (!m.type || m.type === 'chat') && isLlmModel('tokens', m.id, m.name, outputModalities),
           outputModalities, tiered: tiers.length > 0, tiers,
         }
       }))
@@ -607,8 +634,10 @@ export default Plugin.define({
     function onProviderTransform(editor: ProviderEditor) {
       const next: CatalogProvider[] = []
       rates.clear()
+      teamoProviderIDs.clear()
       for (const record of editor.list()) {
         const provider = record.provider
+        if (isTeamoRouterProvider(provider)) teamoProviderIDs.add(provider.id)
         for (const model of record.models.values()) remember(provider.id, model)
         next.push({
           id: provider.id,
@@ -715,7 +744,8 @@ export default Plugin.define({
         activeIDs = catalog.filter((p) => p.activation === "enabled").map((p) => p.id)
       }
       const result = buildSnapshot(catalog, state, activeIDs)
-      result.quotes = quotes(result.providers)
+      const latest = (await loadSnapshots()).at(-1)?.prices ?? []
+      result.quotes = quotes(result.providers, latest)
       return result
     }
 
@@ -1241,9 +1271,19 @@ export default Plugin.define({
             const ids = new Set(catalog.providers.filter(p => p.available).flatMap(p =>
               p.models.filter(m => m.enabled).map(m => `${p.id}/${m.id}`)))
             const quotes = new Map(catalog.quotes?.map(q => [`${q.provider}/${q.modelID}`, q]))
-            if (catalog.providers.some(p => p.id === 'teamorouter' && p.available)) {
+            const teamoProviders = catalog.providers.filter(p => p.available && (teamoProviderIDs.has(p.id) || isTeamoRouterProvider(p)))
+            if (teamoProviders.length > 0) {
               const latest = (await loadSnapshots()).at(-1)?.prices ?? await fetchPricing(opts.fetchUrl, opts.outputWeight, opts.fetchTimeoutMs, signal)
-              for (const p of latest) quotes.set(`teamorouter/${p.modelID}`, { ...toWire(p), provider: 'teamorouter' })
+              for (const prov of teamoProviders) {
+                const idsByPrice = new Map(prov.models.map(m => [priceModelID(m.id).toLowerCase(), m.id]))
+                for (const p of latest) {
+                  const modelID = p.modelID
+                  const targetID = prov.models.some(m => m.id === modelID)
+                    ? modelID
+                    : idsByPrice.get(priceModelID(modelID).toLowerCase()) ?? modelID
+                  quotes.set(`${prov.id}/${targetID}`, { ...toWire(p), provider: prov.id, modelID: targetID })
+                }
+              }
             }
             filtered = []
             for (const [key, q] of quotes) {

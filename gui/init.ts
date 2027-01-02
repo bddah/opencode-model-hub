@@ -269,6 +269,15 @@ function isTextModel(m: ModelWire): boolean {
   return !NON_TEXT_MODEL_RE.test(m.modelID) && !NON_TEXT_MODEL_RE.test(m.name)
 }
 
+function isTeamoRouterProvider(p: { id?: string; name?: string | null }): boolean {
+  return p.id === "teamorouter" || p.id === "teamo" || /teamorouter/i.test(p.name ?? "")
+}
+
+// TeamoRouter model IDs may carry a context suffix in OpenCode config (e.g. `kimi-k3.1-pro[1M]`).
+function priceModelID(id: string): string {
+  return id.replace(/\[[^\]]+\]\s*$/, "")
+}
+
 // ---------------------------------------------------------------------------
 // Pareto frontier computation & formatting
 // ---------------------------------------------------------------------------
@@ -461,7 +470,7 @@ export default plugin.defineWindow((ctx) => {
 
   function applySnapshot(data: Snapshot | undefined | null) {
     if (!data || !Array.isArray(data.prices)) return
-    remote = data.prices.map(m => ({ ...m, provider: 'teamorouter', name: `${m.name} · ${m.provider}` }))
+    remote = data.prices
     mergePrices()
     at = typeof data.at === "number" ? data.at : null
     if (typeof data.version === "string" && data.version) pluginVersion = data.version
@@ -492,6 +501,7 @@ export default plugin.defineWindow((ctx) => {
     changed.Fire()
     try {
       applySnapshot(await callRpc<Snapshot>("refresh"))
+      await loadCatalog()
     } catch (e) {
       error = errorText(e)
     } finally {
@@ -510,6 +520,7 @@ export default plugin.defineWindow((ctx) => {
       const result = await callRpc<{ added: number; total: number; at: number }>("updateModels")
       updateInfo = { total: result.total, added: result.added }
       applySnapshot(await callRpc<Snapshot>("snapshot"))
+      await loadCatalog()
     } catch (e) {
       error = errorText(e)
     } finally {
@@ -716,7 +727,7 @@ export default plugin.defineWindow((ctx) => {
         ? p.models
         : p.models.filter((m) => m.name.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
       const on = p.models.filter((m) => m.enabled).length
-      const open = openProviders[p.id] ?? (q.length > 0 || p.id === "teamorouter" || p.models.length <= 20)
+      const open = openProviders[p.id] ?? (q.length > 0 || isTeamoRouterProvider(p) || p.models.length <= 20)
       const toggleable = p.models.filter((m) => !m.locked)
       const allEnabled = toggleable.length > 0 && toggleable.every((m) => m.enabled)
 
@@ -786,9 +797,32 @@ export default plugin.defineWindow((ctx) => {
   // Chart IDs are provider-qualified. Keep the original ID in linked for RPC.
   function mergePrices() {
     prices.clear()
-    for (const quote of [...local, ...remote]) {
-      const modelID = `${quote.provider}/${quote.modelID}`
-      prices.set(modelID, { ...quote, modelID })
+    const teamoProviders = providers.filter((p) => isTeamoRouterProvider(p))
+    const remoteMapped: ModelWire[] = []
+    if (teamoProviders.length > 0) {
+      for (const p of teamoProviders) {
+        const exact = new Set(p.models.map((m) => m.id))
+        const byNorm = new Map(p.models.map((m) => [priceModelID(m.id).toLowerCase(), m.id]))
+        for (const m of remote) {
+          const targetID = exact.has(m.modelID)
+            ? m.modelID
+            : (byNorm.get(priceModelID(m.modelID).toLowerCase()) ?? m.modelID)
+          remoteMapped.push({ ...m, provider: p.id, modelID: targetID, name: `${m.name} · ${m.provider}` })
+        }
+      }
+    } else {
+      for (const m of remote) {
+        remoteMapped.push({ ...m, provider: "teamorouter", name: `${m.name} · ${m.provider}` })
+      }
+    }
+    for (const quote of [...local, ...remoteMapped]) {
+      const key = `${quote.provider}/${quote.modelID}`
+      const existing = prices.get(key)
+      const merged: ModelWire = existing
+        ? { ...quote, modelID: key, quality: existing.quality, knownQuality: existing.knownQuality }
+        : { ...quote, modelID: key }
+      merged.value = merged.blended !== null && merged.blended > 0 && merged.quality > 0 ? merged.quality / merged.blended : null
+      prices.set(key, merged)
     }
     models = Array.from(prices.values())
   }
